@@ -687,7 +687,10 @@ internal object WeTypeWindowHooks {
             }
         }
 
-        applyBackgroundSurface(decorGroup, context, state, cornerRadii, bounds.top, backgroundHeight)
+        applyBackgroundSurface(
+            decorGroup, context, state, cornerRadii, bounds.top, backgroundHeight,
+            screenClipsBottomCorners = true
+        )
         updateColorOsNavigationAppearance(window, state)
     }
 
@@ -755,12 +758,16 @@ internal object WeTypeWindowHooks {
         top: Int,
         height: Int,
         left: Int = 0,
-        width: Int = parent.width
+        width: Int = parent.width,
+        screenClipsBottomCorners: Boolean = false
     ) {
         val settings = WeTypeSettings.readSnapshotXposed(context.resources)
         val isColorOs = WeTypeColorOsMaterial.isSupported
         val useColorOsMaterial = isColorOs && colorOsMaterialEnabled(context)
         val hyperMaterialEnabled = settings.hyperMaterialEnabled && !isColorOs
+        val outlineCornerRadii = if (hyperMaterialEnabled && screenClipsBottomCorners) {
+            cornerRadii.forHyperMaterialCarrierClipAtScreenEdge()
+        } else cornerRadii
         val overrides = if (hyperMaterialEnabled && WeTypeHyperMaterial.areGlassOverridesAvailable()) {
             settings.glassOverrides
         } else GlassMaterialOverrides()
@@ -808,7 +815,7 @@ internal object WeTypeWindowHooks {
             awaitBackgroundTexture(state, viewRoot)
         }
         if (carrier.background == null || state.backgroundStyle != style || state.backgroundViewRoot !== viewRoot) {
-            applyContinuousCornerOutline(carrier, cornerRadii)
+            applyContinuousCornerOutline(carrier, outlineCornerRadii)
             val material = checkNotNull(state.hyperMaterial)
             val glass = if (!style.hyperMaterialEnabled && !style.colorOsBlurEnabled) {
                 WeTypeGlassMaterial(isDark, style.color, style.blurRadius, style.density)

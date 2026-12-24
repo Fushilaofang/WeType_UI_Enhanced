@@ -53,6 +53,17 @@ class GlassSurfaceGeometryTest {
     }
 
     @Test
+    fun hyperMaterialCarrierClipLeavesBottomClippingToTheDisplay() {
+        val corners = WeTypeCornerRadii(48f, 56f, 120f, 100f)
+
+        assertEquals(
+            WeTypeCornerRadii(48f, 56f, 0f, 0f),
+            corners.forHyperMaterialCarrierClipAtScreenEdge()
+        )
+        assertEquals(WeTypeCornerRadii(48f, 56f, 120f, 100f), corners)
+    }
+
+    @Test
     fun changingTheTopRadiusUpdatesOpticsWithoutMovingTheSurface() {
         val first = resolveGlassSurfaceGeometry(1080, 800, WeTypeCornerRadii(48f, 48f, 120f, 120f), true)
         val second = resolveGlassSurfaceGeometry(1080, 800, WeTypeCornerRadii(64f, 64f, 120f, 120f), true)

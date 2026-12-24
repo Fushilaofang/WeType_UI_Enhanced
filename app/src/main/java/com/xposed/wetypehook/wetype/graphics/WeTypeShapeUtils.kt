@@ -34,6 +34,12 @@ internal data class WeTypeCornerRadii(
             bottomLeft = radius
         )
     }
+
+    // The screen clips the carrier; the material's separate contour still uses the device radii.
+    fun forHyperMaterialCarrierClipAtScreenEdge(): WeTypeCornerRadii = copy(
+        bottomRight = 0f,
+        bottomLeft = 0f
+    )
 }
 
 private val weTypeSmoothContinuity = G2Continuity(

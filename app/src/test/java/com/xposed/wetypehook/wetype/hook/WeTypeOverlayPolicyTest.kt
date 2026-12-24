@@ -34,6 +34,21 @@ class WeTypeOverlayPolicyTest {
     }
 
     @Test
+    fun customToolbarButtonsRemainVisibleBehindTheSettingsOverlay() {
+        val layers = listOf(
+            layer(1, WeTypeLayerRole.Candidate),
+            layer(2, WeTypeLayerRole.CandidateContent, ancestors = listOf(1)),
+            // Models custom_toolbar_item_container_view and its nested icon.
+            layer(3, WeTypeLayerRole.SettingsChrome, ancestors = listOf(1)),
+            layer(4, WeTypeLayerRole.CandidateContent, ancestors = listOf(1, 3)),
+            layer(5, WeTypeLayerRole.CandidateContent, ancestors = listOf(1)),
+            layer(6, WeTypeLayerRole.OverlayKeyboard, owner = 6)
+        )
+
+        assertEquals(mapOf(2 to 0, 5 to 0), resolveWeTypeDrawAlphas(layers, true))
+    }
+
+    @Test
     fun sharedToolbarKeepsNativeSettingsCrossfadeAndPageSwitching() {
         for (toolsRequested in listOf(true, false)) {
             assertEquals(mapOf(7 to 128), resolveWeTypeDrawAlphas(settingsWithSiblingChrome().map {
