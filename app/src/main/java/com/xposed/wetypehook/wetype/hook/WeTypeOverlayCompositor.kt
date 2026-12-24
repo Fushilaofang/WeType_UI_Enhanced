@@ -7,6 +7,7 @@ import android.view.ViewGroup
 import android.view.ViewTreeObserver
 import android.view.inputmethod.EditorInfo
 import android.widget.LinearLayout
+import android.widget.PopupWindow
 import com.xposed.wetypehook.xposed.HookEnvironment
 import com.xposed.wetypehook.xposed.Log
 import com.xposed.wetypehook.xposed.hookAfter
@@ -47,12 +48,17 @@ internal object WeTypeOverlayCompositor {
     }
 
     private val windows = WeakHashMap<View, WindowFrame>()
+    private val windowRegistrationOrder = mutableListOf<WeakReference<View>>()
+    private val popupWindows = WeakHashMap<PopupWindow, WeakReference<View>>()
     private val drawMasks = Collections.synchronizedMap(WeakHashMap<View, Int>())
     private val keyboardClasses = WeakHashMap<Class<*>, Boolean>()
     private val settingsContentGetters = WeakHashMap<Class<*>, Method?>()
     private var settingsManager: Any? = null
     private var toolsRequestedGetter: Method? = null
     private var settingsChromeIds: Set<Int> = emptySet()
+    private var windowRootsReaderResolved = false
+    private var windowRootsReader: (() -> List<View>)? = null
+    private var windowRootsReaderFailureLogged = false
 
     fun install() {
         resolveSettingsStateReader()
@@ -95,6 +101,7 @@ internal object WeTypeOverlayCompositor {
                     serviceDecor(param.thisObject)?.let(::removeWindow)
                 }
             }
+            installPopupWindowHooks()
             Log.i("Success: Hook WeType transparent layer composition")
         }.onFailure {
             Log.i("Failed: Hook WeType transparent layer composition")
@@ -106,32 +113,82 @@ internal object WeTypeOverlayCompositor {
         (service as? InputMethodService)?.takeIf { it.packageName == "com.tencent.wetype" }
             ?.window?.window?.decorView
 
+    private fun installPopupWindowHooks() {
+        val methods = PopupWindow::class.java.declaredMethods.filter {
+            it.name == "showAtLocation" || it.name == "showAsDropDown"
+        }
+        methods.forEach { method ->
+            runCatching {
+                method.hookAfter { param ->
+                    val popup = param.thisObject as? PopupWindow ?: return@hookAfter
+                    if (!popup.isShowing) return@hookAfter
+                    runCatching { registerPopupWindow(popup) }.onFailure {
+                        Log.i("Failed: Track WeType popup window")
+                        Log.i(it)
+                    }
+                }
+            }.onFailure {
+                Log.i("Failed: Hook WeType popup window ${method.name}")
+                Log.i(it)
+            }
+        }
+        runCatching {
+            PopupWindow::class.java.getDeclaredMethod("dismiss").hookAfter { param ->
+                val popup = param.thisObject as? PopupWindow ?: return@hookAfter
+                popupWindows.remove(popup)?.get()?.let(::removeWindow)
+            }
+        }.onFailure {
+            Log.i("Failed: Hook WeType popup dismissal")
+            Log.i(it)
+        }
+    }
+
+    private fun registerPopupWindow(popup: PopupWindow) {
+        val content = popup.contentView ?: return
+        val root = windowRoot(content)
+        if (!containsHostLayer(root)) return
+        popupWindows[popup] = WeakReference(root)
+        registerWindow(root)
+    }
+
     private fun registerServiceWindow(service: Any) {
         serviceDecor(service)?.let(::registerWindow)
     }
 
     fun reconcile(rootViews: List<View>) {
-        rootViews.map { it.rootView }.distinct().filter(::containsHostLayer).forEach(::registerWindow)
+        rootViews.map(::windowRoot).distinct().filter(::containsHostLayer).forEach(::registerWindow)
+    }
+
+    private fun windowRoot(view: View): View {
+        var root = view
+        while (root.parent is View) root = root.parent as View
+        return root
     }
 
     private fun containsHostLayer(view: View): Boolean {
-        if (view.javaClass.name == CANDIDATE_VIEW || isKeyboardRoot(view)) return true
+        if (view.javaClass.name == CANDIDATE_VIEW ||
+            view.javaClass.name in OVERLAY_KEYBOARDS ||
+            view.javaClass.name in SETTINGS_PAGES ||
+            isKeyboardRoot(view)
+        ) return true
         return view is ViewGroup && (0 until view.childCount).any {
             containsHostLayer(view.getChildAt(it))
         }
     }
 
     private fun registerWindow(decor: View) {
-        val frame = windows.getOrPut(decor) { WindowFrame() }
         val observer = decor.viewTreeObserver
         if (!observer.isAlive) return
+        val isNewWindow = !windows.containsKey(decor)
+        val frame = windows.getOrPut(decor) { WindowFrame() }
+        if (isNewWindow) windowRegistrationOrder += WeakReference(decor)
         if (frame.observer?.get() !== observer) {
             removeListener(frame, observer)
             val rootReference = WeakReference(decor)
             val listener = ViewTreeObserver.OnPreDrawListener {
-                rootReference.get()?.let { root ->
-                    runCatching { updateFrame(root, frame) }.onFailure {
-                        clearMasks(frame)
+                if (rootReference.get() != null) {
+                    runCatching { updateAllFrames() }.onFailure {
+                        clearAllMasks()
                         Log.i("Failed: Compose WeType layers")
                         Log.i(it)
                     }
@@ -142,15 +199,23 @@ internal object WeTypeOverlayCompositor {
             frame.listener = listener
             observer.addOnPreDrawListener(listener)
         }
-        updateFrame(decor, frame)
+        updateAllFrames()
     }
 
-    private fun updateFrame(decor: View, frame: WindowFrame) {
+    private fun updateAllFrames() {
+        val registeredRoots = windowRegistrationOrder.mapNotNull { it.get() }
+            .distinct().filter { windows.containsKey(it) }
+        val managerRoots = readWindowRoots()?.map(::windowRoot)?.distinct()
+            ?.filter { windows.containsKey(it) }.orEmpty()
+        val managerRootSet = managerRoots.toSet()
+        val roots = managerRoots + registeredRoots.filterNot(managerRootSet::contains)
         val layers = mutableListOf<WeTypeLayerSnapshot>()
         val views = mutableMapOf<Int, View>()
+        val viewRoots = mutableMapOf<Int, View>()
         var nextId = 0
-        fun visit(view: View, ancestors: List<Int>, parentRendered: Boolean, settingsOwner: Int?,
-                  candidateOwner: Int?, parentOpacity: Float, offsetX: Int, offsetY: Int) {
+        val screenLocation = IntArray(2)
+        fun visit(view: View, root: View, ancestors: List<Int>, parentRendered: Boolean,
+                  settingsOwner: Int?, candidateOwner: Int?, parentOpacity: Float) {
             val id = nextId++
             val rendered = parentRendered && view.isAttachedToWindow &&
                 (view.visibility == View.VISIBLE || view.animation?.hasEnded() == false) &&
@@ -160,8 +225,6 @@ internal object WeTypeOverlayCompositor {
             val owner = if (name == SETTINGS_KEYBOARD) id else settingsOwner
             val candidate = if (name == CANDIDATE_VIEW) id else candidateOwner
             val effectiveOpacity = parentOpacity * view.alpha
-            val left = offsetX + view.left
-            val top = offsetY + view.top
             val role = when {
                 name in OVERLAY_KEYBOARDS -> WeTypeLayerRole.OverlayKeyboard
                 name == CANDIDATE_VIEW -> WeTypeLayerRole.Candidate
@@ -184,28 +247,45 @@ internal object WeTypeOverlayCompositor {
                     val content = runCatching { getter?.invoke(view) as? View }.getOrNull()
                     view.alpha * (content?.alpha ?: 1f)
                 } else effectiveOpacity
+                view.getLocationOnScreen(screenLocation)
                 layers += WeTypeLayerSnapshot(
                     id, role, ancestors, rendered, owner, opacity,
-                    WeTypeLayerBounds(left, top, left + view.width, top + view.height)
+                    WeTypeLayerBounds(
+                        screenLocation[0], screenLocation[1],
+                        screenLocation[0] + view.width, screenLocation[1] + view.height
+                    )
                 )
                 views[id] = view
+                viewRoots[id] = root
             }
             if (view is ViewGroup) {
                 // The host's keyboard containers use standard child order. Z is applied
                 // before index, matching the framework's stable preordered child list.
                 (0 until view.childCount).map(view::getChildAt).sortedBy { it.z }.forEach {
-                    visit(it, ancestors + id, rendered, owner, candidate, effectiveOpacity, left, top)
+                    visit(it, root, ancestors + id, rendered, owner, candidate, effectiveOpacity)
                 }
             }
         }
-        visit(decor, emptyList(), decor.isShown, null, null, 1f, 0, 0)
+        roots.forEach { root ->
+            visit(root, root, emptyList(), root.isShown, null, null, 1f)
+        }
         val toolsRequested = runCatching {
             toolsRequestedGetter?.invoke(settingsManager) as? Boolean
         }.getOrNull()
         val drawingAlphas = resolveWeTypeDrawAlphas(layers, toolsRequested)
-        val masked = drawingAlphas.mapNotNull { (id, alpha) ->
-            views[id]?.let { it to alpha }
-        }.toMap()
+        val maskedByRoot = roots.associateWith { mutableMapOf<View, Int>() }
+        drawingAlphas.forEach { (id, alpha) ->
+            val view = views[id] ?: return@forEach
+            val root = viewRoots[id] ?: return@forEach
+            maskedByRoot[root]?.put(view, alpha)
+        }
+        roots.forEach { root ->
+            val frame = windows[root] ?: return@forEach
+            updateMasks(frame, maskedByRoot[root].orEmpty())
+        }
+    }
+
+    private fun updateMasks(frame: WindowFrame, masked: Map<View, Int>) {
         val previous = frame.maskedViews.mapNotNull { (reference, alpha) ->
             reference.get()?.let { it to alpha }
         }.toMap()
@@ -215,6 +295,32 @@ internal object WeTypeOverlayCompositor {
         // the host's alpha changed. Re-record affected parents when the plan changes.
         (previous.keys + masked.keys).filter { previous[it] != masked[it] }.forEach(::invalidateDrawing)
         frame.maskedViews = masked.map { (view, alpha) -> WeakReference(view) to alpha }
+    }
+
+    private fun readWindowRoots(): List<View>? {
+        if (!windowRootsReaderResolved) {
+            windowRootsReaderResolved = true
+            runCatching {
+                val managerClass = Class.forName("android.view.WindowManagerGlobal")
+                val getInstance = managerClass.getDeclaredMethod("getInstance").apply { isAccessible = true }
+                val viewsField = managerClass.getDeclaredField("mViews").apply { isAccessible = true }
+                windowRootsReader = {
+                    val manager = getInstance.invoke(null)
+                        ?: error("WindowManagerGlobal instance is unavailable")
+                    (viewsField.get(manager) as? Collection<*>)?.filterIsInstance<View>()
+                        ?: error("WindowManagerGlobal.mViews is unavailable")
+                }
+            }.onFailure(::logWindowRootsReaderFailure)
+        }
+        val reader = windowRootsReader ?: return null
+        return runCatching { reader() }.onFailure(::logWindowRootsReaderFailure).getOrNull()
+    }
+
+    private fun logWindowRootsReaderFailure(error: Throwable) {
+        if (windowRootsReaderFailureLogged) return
+        windowRootsReaderFailureLogged = true
+        Log.i("Failed: Read WeType window order; using registration order")
+        Log.i(error)
     }
 
     private fun isKeyboardRoot(view: View): Boolean {
@@ -265,6 +371,10 @@ internal object WeTypeOverlayCompositor {
         frame.maskedViews = emptyList()
     }
 
+    private fun clearAllMasks() {
+        windows.values.forEach(::clearMasks)
+    }
+
     private fun removeListener(frame: WindowFrame, currentObserver: ViewTreeObserver? = null) {
         val listener = frame.listener
         // A floating observer transfers its listeners when the decor attaches. The
@@ -283,6 +393,8 @@ internal object WeTypeOverlayCompositor {
             removeListener(it, decor.viewTreeObserver)
             clearMasks(it)
         }
+        windowRegistrationOrder.removeAll { it.get() == null || it.get() === decor }
+        updateAllFrames()
     }
 
     fun clearAll() {
@@ -291,11 +403,16 @@ internal object WeTypeOverlayCompositor {
             clearMasks(frame)
         }
         windows.clear()
+        windowRegistrationOrder.clear()
+        popupWindows.clear()
         drawMasks.clear()
         keyboardClasses.clear()
         settingsContentGetters.clear()
         settingsManager = null
         toolsRequestedGetter = null
         settingsChromeIds = emptySet()
+        windowRootsReaderResolved = false
+        windowRootsReader = null
+        windowRootsReaderFailureLogged = false
     }
 }

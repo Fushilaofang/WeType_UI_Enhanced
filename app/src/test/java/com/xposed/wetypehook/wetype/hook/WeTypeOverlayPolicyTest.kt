@@ -292,6 +292,35 @@ class WeTypeOverlayPolicyTest {
     }
 
     @Test
+    fun overlayInAnotherWindowHidesAnOverlappingFloatingKeyboard() {
+        val floatingKeyboard = layer(
+            1, WeTypeLayerRole.Keyboard,
+            bounds = WeTypeLayerBounds(240, 420, 840, 720)
+        )
+        val overlayWindow = layer(
+            2, WeTypeLayerRole.OverlayKeyboard,
+            bounds = WeTypeLayerBounds(0, 360, 1080, 820)
+        )
+
+        assertEquals(mapOf(1 to 0), resolveWeTypeDrawAlphas(
+            listOf(floatingKeyboard, overlayWindow), true
+        ))
+        assertEquals(emptyMap<Int, Int>(), resolveWeTypeDrawAlphas(
+            listOf(floatingKeyboard, overlayWindow.copy(
+                bounds = WeTypeLayerBounds(0, 0, 200, 200)
+            )), true
+        ))
+    }
+
+    @Test
+    fun keyboardSelectionPageInAnotherWindowHidesTheFloatingKeyboard() {
+        assertEquals(mapOf(1 to 0), resolveWeTypeDrawAlphas(listOf(
+            layer(1, WeTypeLayerRole.Keyboard, bounds = WeTypeLayerBounds(200, 400, 880, 760)),
+            layer(2, WeTypeLayerRole.SettingsPage, bounds = WeTypeLayerBounds(0, 350, 1080, 820))
+        ), true))
+    }
+
+    @Test
     fun unknownBoundsKeepThePaintOrderBehaviour() {
         val layers = listOf(
             layer(1, WeTypeLayerRole.Candidate),

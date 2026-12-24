@@ -39,7 +39,10 @@ internal fun resolveWeTypeDrawAlphas(
     settingsToolsRequested: Boolean?
 ): Map<Int, Int> {
     val alphas = mutableMapOf<Int, Int>()
-    val overlays = layers.filter { it.role == WeTypeLayerRole.OverlayKeyboard && it.rendered }
+    val overlays = layers.filter {
+        (it.role == WeTypeLayerRole.OverlayKeyboard || it.role == WeTypeLayerRole.SettingsPage) &&
+            it.rendered
+    }
     val chrome = layers.filter { it.role == WeTypeLayerRole.SettingsChrome && it.rendered }
     for (layer in layers) {
         if (!layer.rendered) continue
