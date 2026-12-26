@@ -19,6 +19,7 @@ import android.util.TypedValue
 import android.view.View
 import android.view.ViewGroup
 import android.widget.ImageView
+import android.widget.TextView
 import com.xposed.wetypehook.xposed.Log
 import com.xposed.wetypehook.xposed.findMethod
 import com.xposed.wetypehook.xposed.findMethodInHierarchy
@@ -105,6 +106,9 @@ internal object WeTypeResourceHooks {
     private val candidateMarginInsetWriteDepth = object : ThreadLocal<Int>() {
         override fun initialValue(): Int = 0
     }
+    private val sfReplacementTypefaces = Collections.synchronizedMap(
+        WeakHashMap<Typeface, Boolean>()
+    )
     private val appearanceColorParamsLock = Any()
     private val hsvScratchThreadLocal = object : ThreadLocal<FloatArray>() {
         override fun initialValue(): FloatArray = FloatArray(3)
@@ -140,12 +144,48 @@ internal object WeTypeResourceHooks {
                 val hostAssets = param[0] as? AssetManager ?: return@hookBefore
                 runCatching {
                     SfSymbols.getTypeface(getModuleAssetManager(), hostAssets = hostAssets)
-                }.getOrNull()?.let { param.result = it }
+                }.getOrNull()?.let { typeface ->
+                    sfReplacementTypefaces[typeface] = true
+                    param.result = typeface
+                }
             }
+            hookReplacementFontMetrics()
             Log.i("Success: Hook SF Pro with host WeType font fallback")
         }.onFailure {
             Log.i("Failed: Hook WeType font replacement")
             Log.i(it)
+        }
+    }
+
+    private fun hookReplacementFontMetrics() {
+        val removeFontPadding = { view: TextView, typeface: Typeface? ->
+            if (typeface != null && view.includeFontPadding &&
+                sfReplacementTypefaces.containsKey(typeface)
+            ) {
+                // SF Pro carries symbol glyphs whose font-wide top/bottom bounds are much
+                // taller than the host's text metrics. TextViews created with the original
+                // host font rely on includeFontPadding; keeping it with the replacement font
+                // makes their line box taller than the fixed popup and pins the baseline low.
+                // Center these views with the same ascent/descent metrics the host expects.
+                view.includeFontPadding = false
+            }
+        }
+        TextView::class.java.getMethod("setTypeface", Typeface::class.java)
+            .hookAfter { param ->
+                removeFontPadding(
+                    param.thisObject as? TextView ?: return@hookAfter,
+                    param.argumentOrNull(0) as? Typeface
+                )
+            }
+        TextView::class.java.getMethod(
+            "setTypeface",
+            Typeface::class.java,
+            Int::class.javaPrimitiveType
+        ).hookAfter { param ->
+            removeFontPadding(
+                param.thisObject as? TextView ?: return@hookAfter,
+                param.argumentOrNull(0) as? Typeface
+            )
         }
     }
 
